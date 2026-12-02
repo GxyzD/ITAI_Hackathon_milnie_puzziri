@@ -1,11 +1,33 @@
-"""Greedy construction, hill climbing and uniform-cost road search for benchmark v2."""
+"""Distance-first greedy construction, pair-level local search, (1+lambda)-ES and uniform-cost road search."""
 import argparse
 from copy import deepcopy
 from heapq import heappop, heappush
 import json
 from pathlib import Path
+import random
 
 from benchmarks_v2.benchmark import evaluate, greedy, validate_case
+
+# The brief (Week 14, slide 23) asks to minimise the total distance travelled by
+# all vans, so distance is the primary term.  Makespan stays configurable as a
+# secondary term: with MAKESPAN_WEIGHT = 0 the score is pure distance, and the
+# lexicographic (distance, makespan) tie-break in solve() decides equal-distance
+# plans in favour of the lower makespan.
+DISTANCE_WEIGHT = 1.0
+MAKESPAN_WEIGHT = 0.0
+
+# Construction is still distance-per-scooter driven, but penalise overloading a
+# single van.  Without this a van can collect dozens of tiny pairs.
+CONSTRUCTION_WORKLOAD_WEIGHT = 0.35
+CONSTRUCTION_STOP_PENALTY = 0.02
+
+# Local search / (1+lambda)-ES budget.  The search is deterministic for a given
+# case because the ES random generator is seeded with the case id.
+MAX_SEARCH_EVALUATIONS = 250
+LOCAL_SEARCH_IMPROVEMENTS = 40
+ES_ROUNDS = 20
+ES_LAMBDA = 3
+ES_STALE_ROUNDS = 6
 
 class Router:
     def __init__(self, case):
@@ -112,7 +134,10 @@ def construct(case, router):
                     finish = times[tid]+travel+duration
                     quantity = min(balance[source],-balance[dest],truck["capacity"])
                     if finish <= case["deadline_minutes"]:
-                        candidates.append(((approach+outward)/quantity, finish, tid, source, quantity))
+                        score = ((approach+outward)/quantity
+                                 + CONSTRUCTION_WORKLOAD_WEIGHT*finish/case["deadline_minutes"]
+                                 + CONSTRUCTION_STOP_PENALTY*len(stops[tid]))
+                        candidates.append((score, finish, tid, source, quantity))
             if not candidates:
                 raise ValueError("Construction cannot finish within the deadline")
             _, finish, tid, source, quantity = min(candidates)
@@ -122,24 +147,177 @@ def construct(case, router):
             pos[tid], times[tid] = stations[dest]["node_id"], finish
     return {"routes": [dict(truck_id=tid,stops=route) for tid,route in stops.items() if route]}
 
+
+def _routes_from_plan(plan, truck_ids):
+    """Convert a stop plan into per-truck lists of atomic pickup/drop pairs."""
+    routes = {tid: [] for tid in truck_ids}
+    for route in plan["routes"]:
+        stops = route["stops"]
+        if len(stops) % 2:
+            raise ValueError("Stops must form pickup/drop pairs")
+        routes[route["truck_id"]] = [stops[i:i+2] for i in range(0, len(stops), 2)]
+    return routes
+
+def _plan_from_routes(routes, truck_ids):
+    return {"routes": [
+        {"truck_id": tid, "stops": [stop for pair in routes[tid] for stop in pair]}
+        for tid in truck_ids if routes[tid]
+    ]}
+
+def _copy_routes(routes):
+    return {tid: [list(pair) for pair in pairs] for tid, pairs in routes.items()}
+
+def _route_swaps(routes, truck_ids):
+    for i in range(len(truck_ids)):
+        for j in range(i+1, len(truck_ids)):
+            left, right = truck_ids[i], truck_ids[j]
+            if routes[left] == routes[right]:
+                continue
+            candidate = _copy_routes(routes)
+            candidate[left], candidate[right] = candidate[right], candidate[left]
+            yield _plan_from_routes(candidate, truck_ids)
+
+def _relocates(routes, truck_ids):
+    """Move a pickup/drop pair, longest routes first, shortest targets first."""
+    source_order = sorted(truck_ids, key=lambda tid: len(routes[tid]), reverse=True)
+    target_order = sorted(truck_ids, key=lambda tid: len(routes[tid]))
+    for src in source_order:
+        for a in range(len(routes[src])):
+            for dst in target_order:
+                if dst == src:
+                    continue
+                for b in range(len(routes[dst]) + 1):
+                    candidate = _copy_routes(routes)
+                    pair = candidate[src].pop(a)
+                    candidate[dst].insert(b, pair)
+                    yield _plan_from_routes(candidate, truck_ids)
+
+def _reorders(routes, truck_ids):
+    for tid in truck_ids:
+        size = len(routes[tid])
+        if size < 2:
+            continue
+        for a in range(size):
+            for b in range(size):
+                if a == b:
+                    continue
+                candidate = _copy_routes(routes)
+                pair = candidate[tid].pop(a)
+                candidate[tid].insert(b, pair)
+                yield _plan_from_routes(candidate, truck_ids)
+
+def _pair_swaps(routes, truck_ids):
+    for i, src in enumerate(truck_ids):
+        for j in range(i, len(truck_ids)):
+            dst = truck_ids[j]
+            for a in range(len(routes[src])):
+                start = a + 1 if src == dst else 0
+                for b in range(start, len(routes[dst])):
+                    candidate = _copy_routes(routes)
+                    candidate[src][a], candidate[dst][b] = candidate[dst][b], candidate[src][a]
+                    yield _plan_from_routes(candidate, truck_ids)
+
+def _reversals(routes, truck_ids):
+    for tid in truck_ids:
+        size = len(routes[tid])
+        for a in range(size):
+            for b in range(a+1, size):
+                candidate = _copy_routes(routes)
+                candidate[tid][a:b+1] = reversed(candidate[tid][a:b+1])
+                yield _plan_from_routes(candidate, truck_ids)
+
+def _neighborhood(routes, truck_ids):
+    """Round-robin the move families so no single family exhausts the budget."""
+    generators = [
+        _route_swaps(routes, truck_ids),
+        _relocates(routes, truck_ids),
+        _reorders(routes, truck_ids),
+        _pair_swaps(routes, truck_ids),
+        _reversals(routes, truck_ids),
+    ]
+    while generators:
+        for generator in list(generators):
+            try:
+                yield next(generator)
+            except StopIteration:
+                generators.remove(generator)
+
+def _random_relocate(routes, truck_ids, rng):
+    sources = [tid for tid in truck_ids if routes[tid]]
+    if not sources:
+        return
+    src = rng.choice(sources)
+    a = rng.randrange(len(routes[src]))
+    pair = routes[src].pop(a)
+    dst = rng.choice(truck_ids)
+    routes[dst].insert(rng.randint(0, len(routes[dst])), pair)
+
+def _random_pair_swap(routes, truck_ids, rng):
+    pairs = [(tid, i) for tid in truck_ids for i in range(len(routes[tid]))]
+    if len(pairs) < 2:
+        return
+    (left, a), (right, b) = rng.sample(pairs, 2)
+    routes[left][a], routes[right][b] = routes[right][b], routes[left][a]
+
+def _random_reverse(routes, truck_ids, rng):
+    candidates = [tid for tid in truck_ids if len(routes[tid]) >= 2]
+    if not candidates:
+        return
+    tid = rng.choice(candidates)
+    a, b = sorted(rng.sample(range(len(routes[tid])), 2))
+    routes[tid][a:b+1] = reversed(routes[tid][a:b+1])
+
+def _random_route_swap(routes, truck_ids, rng):
+    if len(truck_ids) < 2:
+        return
+    left, right = rng.sample(truck_ids, 2)
+    routes[left], routes[right] = routes[right], routes[left]
+
+def _random_mutant(routes, truck_ids, rng):
+    candidate = _copy_routes(routes)
+    for _ in range(rng.randint(1, 3)):
+        roll = rng.random()
+        if roll < 0.55:
+            _random_relocate(candidate, truck_ids, rng)
+        elif roll < 0.75:
+            _random_pair_swap(candidate, truck_ids, rng)
+        elif roll < 0.9:
+            _random_reverse(candidate, truck_ids, rng)
+        else:
+            _random_route_swap(candidate, truck_ids, rng)
+    return _plan_from_routes(candidate, truck_ids)
+
 def solve(case):
     validate_case(case)
     router = Router(case)
+    truck_ids = [truck["id"] for truck in case["trucks"]]
     baseline_plan = greedy(case)
     baseline, baseline_log = explicit(case, baseline_plan, router, "time")
     baseline_metrics = evaluate(case, baseline)
+    distance_reference = max(baseline_metrics["distance_km"], 1e-9)
+    makespan_reference = max(baseline_metrics["makespan_minutes"], 1e-9)
+
+    def normalized_score(metrics):
+        """Lower is better; metrics are scaled by the greedy baseline for this case."""
+        return (DISTANCE_WEIGHT*metrics["distance_km"]/distance_reference
+                + MAKESPAN_WEIGHT*metrics["makespan_minutes"]/makespan_reference)
+
     best = None
+    evaluations = 0
     def consider(plan):
-        nonlocal best
+        nonlocal best, evaluations
+        evaluations += 1
         for objective in ("distance", "time"):
             try:
                 solution, log = explicit(case, plan, router, objective)
                 metrics = evaluate(case, solution)
             except ValueError:
                 continue
-            key = metrics["distance_km"], metrics["makespan_minutes"]
-            if metrics["complete"] and (best is None or key < best[0]):
-                best = key, deepcopy(plan), solution, log, metrics
+            if metrics["complete"]:
+                key = (normalized_score(metrics),
+                       metrics["distance_km"], metrics["makespan_minutes"])
+                if best is None or key < best[0]:
+                    best = key, deepcopy(plan), solution, log, metrics
     consider(baseline_plan)
     try:
         consider(construct(case, router))
@@ -147,25 +325,48 @@ def solve(case):
         pass
     if best is None:
         raise ValueError("No complete feasible solution found")
-    # Hill climbing over whole-route assignments and adjacent pickup/delivery pairs.
-    for _ in range(2):
-        original = best
-        plan = original[1]
-        routes = plan["routes"]
-        for i in range(len(routes)):
-            for j in range(i+1,len(routes)):
-                candidate = deepcopy(plan)
-                candidate["routes"][i]["truck_id"], candidate["routes"][j]["truck_id"] = (
-                    candidate["routes"][j]["truck_id"], candidate["routes"][i]["truck_id"])
+    def local_search():
+        """First-improvement local search over pair-level VRP moves."""
+        routes = _routes_from_plan(best[1], truck_ids)
+        improvements = 0
+        while improvements < LOCAL_SEARCH_IMPROVEMENTS and evaluations < MAX_SEARCH_EVALUATIONS:
+            before = best[0]
+            for candidate in _neighborhood(routes, truck_ids):
+                if evaluations >= MAX_SEARCH_EVALUATIONS:
+                    return
                 consider(candidate)
-        for i, route in enumerate(routes):
-            for j in range(0,len(route["stops"])-2,2):
-                candidate = deepcopy(plan)
-                sequence = candidate["routes"][i]["stops"]
-                sequence[j:j+4] = sequence[j+2:j+4]+sequence[j:j+2]
-                consider(candidate)
-        if best is original:
+                if best[0] < before:
+                    improvements += 1
+                    routes = _routes_from_plan(best[1], truck_ids)
+                    break
+            else:
+                break
+
+    local_search()
+
+    # (1+lambda)-ES: sample mutants of the incumbent, keep the best.  This is
+    # the combinatorial analogue of the accept-if-better ES from Week 9.
+    rng = random.Random(f"es:{case['id']}")
+    stale = 0
+    for _ in range(ES_ROUNDS):
+        if evaluations >= MAX_SEARCH_EVALUATIONS:
             break
+        base_routes = _routes_from_plan(best[1], truck_ids)
+        before = best[0]
+        for _ in range(ES_LAMBDA):
+            if evaluations >= MAX_SEARCH_EVALUATIONS:
+                break
+            consider(_random_mutant(base_routes, truck_ids, rng))
+        if best[0] < before:
+            stale = 0
+        else:
+            stale += 1
+            if stale >= ES_STALE_ROUNDS:
+                break
+
+    if evaluations < MAX_SEARCH_EVALUATIONS:
+        local_search()
+
     return best[2], best[3], best[4], baseline, baseline_metrics
 
 if __name__ == "__main__":
