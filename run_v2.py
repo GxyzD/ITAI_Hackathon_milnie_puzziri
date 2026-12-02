@@ -7,10 +7,6 @@ from time import perf_counter
 from solver_v2 import solve
 
 ROOT = Path(__file__).resolve().parent
-# The manifest hashes are over LF content; a Windows checkout with autocrlf
-# rewrites the corpus to CRLF, so normalise line endings before hashing.
-def digest(path):
-    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 def run():
     manifest = json.loads((ROOT/"benchmarks_v2/manifest.json").read_text())
     output = ROOT/"v2-results"
@@ -18,7 +14,7 @@ def run():
     records = []
     for index, entry in enumerate(manifest["cases"]):
         source = ROOT/"benchmarks_v2"/entry["file"]
-        assert digest(source) == entry["sha256"]
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == entry["sha256"]
         case = json.loads(source.read_text())
         start = perf_counter()
         solution, log, metrics, baseline, base_metrics = solve(case)
