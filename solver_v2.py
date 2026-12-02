@@ -29,15 +29,49 @@ ES_ROUNDS = 20
 ES_LAMBDA = 3
 ES_STALE_ROUNDS = 6
 
+# Visit merging (multi-pickup / multi-drop) after the pair-level search.
+MERGE_VISITS = True
+MERGE_EVALUATIONS = 300
+
+# Road search algorithm: "astar" (default) or "dijkstra" (uniform-cost search).
+# Both return the same optimal path; A* expands fewer nodes thanks to the heuristic.
+SEARCH_ALGORITHM = "astar"
+
 class Router:
-    def __init__(self, case):
+    def __init__(self, case, algorithm=None):
         self.period = case["period"]
+        self.algorithm = algorithm or SEARCH_ALGORITHM
         self.edges = {e["id"]: e for e in case["edges"]}
         self.adj = {n["id"]: [] for n in case["nodes"]}
         for edge in case["edges"]:
             self.adj[edge["from"]].append(edge)
         self.events = sorted(case["events"], key=lambda e: e["at_minute"])
         self.cache = {}
+        # Statistics for the Dijkstra vs A* comparison (cache hits are not counted).
+        self.searches = 0
+        self.expanded = 0
+        # A* heuristic data.  Straight-line distance never exceeds the road
+        # distance of an edge (checked on the whole corpus), so
+        #   h_distance(n) = euclid(n, goal)                 -- admissible & consistent
+        #   h_time(n)     = euclid(n, goal) / max_speed     -- admissible & consistent
+        # where max_speed is the fastest km/min of any edge in this period.
+        # Cases without coordinates fall back to h = 0, i.e. plain Dijkstra.
+        self.coords = {n["id"]: (n["x_km"], n["y_km"]) for n in case["nodes"]
+                       if "x_km" in n and "y_km" in n}
+        if len(self.coords) != len(case["nodes"]):
+            self.coords = {}
+        speeds = [e["distance_km"]/e["travel_minutes"][self.period]
+                  for e in case["edges"] if e["travel_minutes"][self.period] > 0]
+        self.max_speed = max(speeds, default=0.)
+
+    def heuristic(self, node, end, objective):
+        if self.algorithm != "astar" or not self.coords:
+            return 0.
+        (x1, y1), (x2, y2) = self.coords[node], self.coords[end]
+        straight = ((x1-x2)**2+(y1-y2)**2)**.5
+        if objective == "distance":
+            return straight
+        return straight/self.max_speed if self.max_speed > 0 else 0.
 
     def closed(self, minute):
         return frozenset(eid for event in self.events if event["at_minute"] <= minute+1e-9
@@ -47,12 +81,17 @@ class Router:
         key = start, end, closed, objective
         if key in self.cache:
             return self.cache[key]
-        queue = [(0., 0., start)]
+        # Queue entries: (f = g_primary + h, g_secondary, g_primary, node).
+        # The cost is lexicographic (primary, secondary); h only bounds the
+        # primary term, so with h = 0 this is exactly the old uniform-cost search.
+        self.searches += 1
+        queue = [(self.heuristic(start, end, objective), 0., 0., start)]
         best, parent = {start: (0., 0.)}, {}
         while queue:
-            primary, secondary, node = heappop(queue)
+            _, secondary, primary, node = heappop(queue)
             if (primary, secondary) != best[node]:
                 continue
+            self.expanded += 1
             if node == end:
                 route = []
                 while node != start:
@@ -71,7 +110,8 @@ class Router:
                 following = edge["to"]
                 if cost < best.get(following, (float("inf"), float("inf"))):
                     best[following], parent[following] = cost, edge
-                    heappush(queue, (*cost, following))
+                    heappush(queue, (cost[0]+self.heuristic(following, end, objective),
+                                     cost[1], cost[0], following))
         raise ValueError("No accessible road path")
 
     def leg(self, start, end, minute, objective, truck, station):
@@ -287,6 +327,44 @@ def _random_mutant(routes, truck_ids, rng):
             _random_route_swap(candidate, truck_ids, rng)
     return _plan_from_routes(candidate, truck_ids)
 
+def _loads_ok(stops, initial_load, capacity):
+    load = initial_load
+    for stop in stops:
+        load += stop.get("pickup", 0)-stop.get("drop", 0)
+        if load < 0 or load > capacity:
+            return False
+    return True
+
+def _merge_candidates(plan, trucks):
+    """Visit-merge neighbourhood (multi-pickup / multi-drop).
+
+    The pair representation forces a van to be empty after every pickup->drop
+    pair, so it often drives A->B->A->C.  If a station is visited twice by the
+    same van with only pickups (or only drops), move the whole quantity to one
+    of the two visits and delete the other one.  The van then carries scooters
+    for several destinations at once (A->B->C), which by the triangle
+    inequality never makes the road distance longer.  Capacity is checked here,
+    stock and the deadline are checked by evaluate() in consider().
+    """
+    for r, route in enumerate(plan["routes"]):
+        stops, truck = route["stops"], trucks[route["truck_id"]]
+        for p in range(len(stops)):
+            for q in range(p+1, len(stops)):
+                a, b = stops[p], stops[q]
+                if a["station_id"] != b["station_id"]:
+                    continue
+                for kind, other in (("pickup", "drop"), ("drop", "pickup")):
+                    if a.get(other, 0) or b.get(other, 0) or not a.get(kind, 0) or not b.get(kind, 0):
+                        continue
+                    for keep, remove in ((p, q), (q, p)):
+                        new_stops = [dict(s) for s in stops]
+                        new_stops[keep][kind] += new_stops[remove][kind]
+                        del new_stops[remove]
+                        if _loads_ok(new_stops, truck.get("initial_load", 0), truck["capacity"]):
+                            candidate = deepcopy(plan)
+                            candidate["routes"][r]["stops"] = new_stops
+                            yield candidate
+
 def solve(case):
     validate_case(case)
     router = Router(case)
@@ -367,6 +445,24 @@ def solve(case):
     if evaluations < MAX_SEARCH_EVALUATIONS:
         local_search()
 
+    # Post-optimisation: merge repeated visits so a van can carry scooters
+    # from several pickups / to several drops (leaves the pair representation,
+    # so it runs after the pair-level search).  First-improvement hill climbing.
+    if MERGE_VISITS:
+        trucks = {t["id"]: t for t in case["trucks"]}
+        budget = evaluations+MERGE_EVALUATIONS
+        improved = True
+        while improved and evaluations < budget:
+            improved = False
+            before = best[0]
+            for candidate in _merge_candidates(best[1], trucks):
+                if evaluations >= budget:
+                    break
+                consider(candidate)
+                if best[0] < before:
+                    improved = True
+                    break
+
     return best[2], best[3], best[4], baseline, baseline_metrics
 
 if __name__ == "__main__":
@@ -381,4 +477,3 @@ if __name__ == "__main__":
     args.output.with_suffix(".reroutes.json").write_text(json.dumps(log,indent=2),encoding="utf-8")
     args.output.with_suffix(".metrics.json").write_text(json.dumps(metrics,indent=2),encoding="utf-8")
     print(json.dumps({k:v for k,v in metrics.items() if k not in ("routes","final_stock")},indent=2))
-
