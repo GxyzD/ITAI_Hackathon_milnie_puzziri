@@ -1,0 +1,2 @@
+# Preserve published benchmark checksums on Windows.
+benchmarks_v2/cases/*.json text eol=lf

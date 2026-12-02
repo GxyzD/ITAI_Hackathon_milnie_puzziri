@@ -403,14 +403,14 @@ def solve(case):
         pass
     if best is None:
         raise ValueError("No complete feasible solution found")
-    def local_search():
+    def local_search(limit=MAX_SEARCH_EVALUATIONS):
         """First-improvement local search over pair-level VRP moves."""
         routes = _routes_from_plan(best[1], truck_ids)
         improvements = 0
-        while improvements < LOCAL_SEARCH_IMPROVEMENTS and evaluations < MAX_SEARCH_EVALUATIONS:
+        while improvements < LOCAL_SEARCH_IMPROVEMENTS and evaluations < limit:
             before = best[0]
             for candidate in _neighborhood(routes, truck_ids):
-                if evaluations >= MAX_SEARCH_EVALUATIONS:
+                if evaluations >= limit:
                     return
                 consider(candidate)
                 if best[0] < before:
@@ -420,7 +420,11 @@ def solve(case):
             else:
                 break
 
-    local_search()
+    # Reserve evaluations for ES before the first local-search pass.
+    # Unused ES allowance goes to the final local-search pass.
+    es_budget = min(ES_ROUNDS * ES_LAMBDA,
+                    max(0, MAX_SEARCH_EVALUATIONS - evaluations))
+    local_search(MAX_SEARCH_EVALUATIONS - es_budget)
 
     # (1+lambda)-ES: sample mutants of the incumbent, keep the best.  This is
     # the combinatorial analogue of the accept-if-better ES from Week 9.
