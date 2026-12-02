@@ -1,0 +1,1 @@
+{"reroutes":[{"at_minute":4.0600000000000005,"truck_id":"v1","node_id":"n008","station_id":"s015","closed_edge_ids":["n014_n013"],"old_edge_ids":["n008_n014","n014_n013","n013_n019"],"new_edge_ids":["n008_n014","n014_n020","n020_n019"]}]}

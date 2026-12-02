@@ -1,0 +1,1 @@
+{"routes":[{"truck_id":"v0","stops":[{"station_id":"a","pickup":6,"edge_ids":[]},{"station_id":"d","drop":6,"edge_ids":["A_X","X_C","C_D"]}]}]}

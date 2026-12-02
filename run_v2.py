@@ -1,0 +1,41 @@
+"""Verify the frozen v2 corpus and evaluate explicit-path solutions."""
+import hashlib
+import json
+from pathlib import Path
+from statistics import mean
+from time import perf_counter
+from solver_v2 import solve
+
+ROOT = Path(__file__).resolve().parent
+def run():
+    manifest = json.loads((ROOT/"benchmarks_v2/manifest.json").read_text())
+    output = ROOT/"v2-results"
+    output.mkdir(exist_ok=True)
+    records = []
+    for index, entry in enumerate(manifest["cases"]):
+        source = ROOT/"benchmarks_v2"/entry["file"]
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == entry["sha256"]
+        case = json.loads(source.read_text())
+        start = perf_counter()
+        solution, log, metrics, baseline, base_metrics = solve(case)
+        assert all("edge_ids" in stop for route in solution["routes"] for stop in route["stops"])
+        assert metrics["complete"] and base_metrics["complete"]
+        record = dict(id=case["id"], difficulty=case["difficulty"],
+                      distance_km=metrics["distance_km"], makespan_minutes=metrics["makespan_minutes"],
+                      baseline_km=base_metrics["distance_km"], baseline_minutes=base_metrics["makespan_minutes"],
+                      runtime_ms=(perf_counter()-start)*1000, complete=metrics["complete"])
+        records.append(record)
+        for suffix, data in [(".json",solution),(".reroutes.json",log)]:
+            (output/(case["id"]+suffix)).write_text(json.dumps(data,separators=(",",":")),encoding="utf-8")
+        if (index+1)%100==0:
+            print(index+1, flush=True)
+    summary = []
+    for level in sorted({r["difficulty"] for r in records}):
+        rows = [r for r in records if r["difficulty"]==level]
+        summary.append(dict(difficulty=level,count=len(rows),**{
+            k:mean(r[k] for r in rows) for k in ("distance_km","makespan_minutes","baseline_km","baseline_minutes","runtime_ms")}))
+    (output/"report.json").write_text(json.dumps(dict(summary=summary,records=records),indent=2))
+    print(json.dumps(summary,indent=2),flush=True)
+if __name__=="__main__":
+    run()
+
